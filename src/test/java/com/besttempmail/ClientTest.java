@@ -277,6 +277,33 @@ class ClientTest {
     }
 
     @Test
+    void aShort429DuringAWaitPausesAndKeepsWaiting() throws Exception {
+        AtomicInteger waits = new AtomicInteger();
+        serve(r -> {
+            if (!r.path.endsWith("/wait")) return listing();
+            if (waits.incrementAndGet() == 1) {
+                return json(429, "{\"error\":\"Too many concurrent wait requests.\"}").header("Retry-After", "1");
+            }
+            return json(200, "{\"message\":" + SUMMARY + "}");
+        });
+        long t = System.nanoTime();
+        assertEquals("m1", client.waitForMessage(ADDR, waitFor(10)).getId());
+        assertTrue(System.nanoTime() - t >= 900_000_000L, "did not pause for Retry-After");
+        assertEquals(2, waits.get());
+    }
+
+    @Test
+    void aLong429DuringAWaitIsThrownAtOnce() throws Exception {
+        serve(r -> r.path.endsWith("/wait")
+                ? json(429, "{\"error\":\"Daily limit reached.\"}").header("Retry-After", "3600")
+                : listing());
+        long t = System.nanoTime();
+        ApiException e = assertThrows(ApiException.class, () -> client.waitForMessage(ADDR, waitFor(10)));
+        assertEquals(429, e.getStatus());
+        assertTrue(System.nanoTime() - t < 2_000_000_000L, "should not have waited");
+    }
+
+    @Test
     void waitForMessageNeverLongPollsWhenAFilterIsSet() throws Exception {
         AtomicInteger calls = new AtomicInteger();
         MockServer s = serve(r -> {

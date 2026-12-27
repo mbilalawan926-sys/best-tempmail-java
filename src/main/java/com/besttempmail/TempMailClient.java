@@ -35,13 +35,17 @@ import java.util.Optional;
  */
 public final class TempMailClient {
     public static final String DEFAULT_BASE_URL = "https://api.best-tempmail.com/v1";
-    public static final String VERSION = "1.0.0";
+    public static final String VERSION = "1.0.1";
     public static final int MAX_BULK_INBOXES = 50;
 
     // The server caps one long poll at 55 seconds; asking for 50 leaves room.
     private static final long MAX_SERVER_WAIT = 50;
     // Gap between polls when a filter is set and the long poll cannot be used.
     private static final long FILTERED_POLL_MILLIS = 2000;
+    /** A 429 inside a wait with no Retry-After pauses this long. */
+    private static final Duration DEFAULT_BACKOFF = Duration.ofSeconds(5);
+    /** A longer Retry-After is a real limit (the free daily cap, say) and is thrown. */
+    private static final Duration MAX_BACKOFF = Duration.ofSeconds(30);
 
     private final String apiKey;
     private final String baseUrl;
@@ -253,25 +257,47 @@ public final class TempMailClient {
         Map<String, String> q = list.toQuery();
         String path = "/inboxes/" + esc(address) + "/messages";
 
-        List<MessageSummary> first = new MessageList(call("GET", path, q, null)).getMessages();
-        if (!first.isEmpty()) return first.get(0);
+        try {
+            List<MessageSummary> first = new MessageList(call("GET", path, q, null)).getMessages();
+            if (!first.isEmpty()) return first.get(0);
+        } catch (ApiException e) {
+            pauseIfBusy(e, deadline);
+        }
 
         boolean filtered = list.isFiltering();
         while (true) {
             long left = deadline - System.nanoTime();
             if (left <= 0) break;
-            if (filtered) {
-                sleep(Math.min(FILTERED_POLL_MILLIS, Math.max(1, left / 1_000_000)));
-                List<MessageSummary> page = new MessageList(call("GET", path, q, null)).getMessages();
-                if (!page.isEmpty()) return page.get(0);
-            } else {
-                long secs = Math.max(1, Math.min(MAX_SERVER_WAIT, (left + 999_999_999L) / 1_000_000_000L));
-                MessageSummary m = waitOnce(address, secs);
-                if (m != null) return m;
+            try {
+                if (filtered) {
+                    sleep(Math.min(FILTERED_POLL_MILLIS, Math.max(1, left / 1_000_000)));
+                    List<MessageSummary> page = new MessageList(call("GET", path, q, null)).getMessages();
+                    if (!page.isEmpty()) return page.get(0);
+                } else {
+                    long secs = Math.max(1, Math.min(MAX_SERVER_WAIT, (left + 999_999_999L) / 1_000_000_000L));
+                    MessageSummary m = waitOnce(address, secs);
+                    if (m != null) return m;
+                }
+            } catch (ApiException e) {
+                pauseIfBusy(e, deadline);
             }
         }
         double waited = (System.nanoTime() - started) / 1e9;
         throw new NoMessageException(String.format("no matching message arrived at %s within %.1fs", address, waited));
+    }
+
+    /**
+     * A short 429 (too many waits open on one key, normal when tests run in
+     * parallel) means "try again in a moment", not "give up": this pauses for
+     * its Retry-After, within the deadline, and returns. Anything else, and a
+     * Retry-After over 30 seconds (a real limit), is rethrown.
+     */
+    private static void pauseIfBusy(ApiException e, long deadline) {
+        if (e.getStatus() != 429) throw e;
+        Duration pause = e.getRetryAfter() != null ? e.getRetryAfter() : DEFAULT_BACKOFF;
+        if (pause.compareTo(MAX_BACKOFF) > 0) throw e;
+        long left = (deadline - System.nanoTime()) / 1_000_000;
+        if (left > 0) sleep(Math.min(left, pause.toMillis()));
     }
 
     /**
